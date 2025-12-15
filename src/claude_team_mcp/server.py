@@ -2032,8 +2032,11 @@ def run_server():
     logger.info(f"Transport: {_transport_mode}")
 
     if _transport_mode == "http":
+        # Configure FastMCP settings for HTTP transport
+        mcp.settings.host = "127.0.0.1"
+        mcp.settings.port = _http_port
         logger.info(f"HTTP endpoint: http://127.0.0.1:{_http_port}/mcp")
-        mcp.run(transport="streamable-http", host="127.0.0.1", port=_http_port)
+        mcp.run(transport="streamable-http")
     else:
         mcp.run(transport="stdio")
 
