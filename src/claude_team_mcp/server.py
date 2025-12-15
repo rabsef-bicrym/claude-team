@@ -6,10 +6,12 @@ Allows a "manager" Claude Code session to spawn and coordinate multiple
 "worker" Claude Code sessions.
 """
 
+import argparse
 import asyncio
 import logging
 import os
 import subprocess
+import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -217,6 +219,51 @@ class AppContext:
 
 
 # =============================================================================
+# HTTP Server Configuration
+# =============================================================================
+
+# Module-level HTTP port configuration (set by CLI arg or default)
+_http_port: int = 8765
+
+
+def run_http_server(port: int) -> None:
+    """
+    Run the HTTP server using uvicorn in a background thread.
+
+    This function creates a new event loop for the HTTP server since it runs
+    in a separate thread from the main stdio transport. It uses the same
+    FastMCP instance (mcp) so all tools/resources/context are shared.
+
+    Args:
+        port: Port number for the HTTP server
+    """
+    import uvicorn
+
+    # Create the Starlette app from the FastMCP instance
+    # This uses streamable-http transport which supports MCP over HTTP
+    starlette_app = mcp.streamable_http_app()
+
+    # Configure uvicorn with settings appropriate for a local TUI client
+    config = uvicorn.Config(
+        starlette_app,
+        host="127.0.0.1",  # Only listen on localhost
+        port=port,
+        log_level="warning",  # Reduce noise - we use stdio for main MCP comms
+        access_log=False,  # Disable access logs for cleaner output
+    )
+    server = uvicorn.Server(config)
+
+    # Create a new event loop for this thread
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    try:
+        loop.run_until_complete(server.serve())
+    finally:
+        loop.close()
+
+
+# =============================================================================
 # Lifespan Management
 # =============================================================================
 
@@ -259,6 +306,17 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
         registry=SessionRegistry(),
     )
 
+    # Spawn HTTP server in a daemon thread for TUI connectivity
+    # The thread is daemon so it exits when the main thread exits
+    http_thread = threading.Thread(
+        target=run_http_server,
+        args=(_http_port,),
+        daemon=True,
+        name="http-server",
+    )
+    http_thread.start()
+    logger.info(f"HTTP server started on http://127.0.0.1:{_http_port}/mcp")
+
     try:
         yield ctx
     finally:
@@ -266,6 +324,7 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
         logger.info("Claude Team MCP Server shutting down...")
         if ctx.registry.count() > 0:
             logger.info(f"Cleaning up {ctx.registry.count()} managed session(s)...")
+        # HTTP thread is daemon, will exit automatically
         logger.info("Shutdown complete")
 
 
@@ -1985,8 +2044,34 @@ async def resource_session_screen(
 
 
 def run_server():
-    """Run the MCP server with stdio transport."""
+    """
+    Run the MCP server with dual transport (stdio + HTTP).
+
+    The stdio transport handles MCP communication with Claude Code,
+    while the HTTP server (streamable-http) enables TUI client connectivity.
+    """
+    global _http_port
+
+    # Parse command-line arguments
+    parser = argparse.ArgumentParser(
+        description="Claude Team MCP Server - manage multiple Claude Code sessions",
+    )
+    parser.add_argument(
+        "--http-port",
+        type=int,
+        default=8765,
+        help="Port for HTTP server (default: 8765). The TUI connects via this port.",
+    )
+    args = parser.parse_args()
+
+    # Set module-level HTTP port from CLI arg
+    _http_port = args.http_port
+
     logger.info("Starting Claude Team MCP Server...")
+    logger.info(f"HTTP port: {_http_port}")
+
+    # Run stdio transport in main thread
+    # HTTP server is spawned as daemon thread in app_lifespan
     mcp.run(transport="stdio")
 
 
